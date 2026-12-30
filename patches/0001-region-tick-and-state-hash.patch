@@ -1,0 +1,465 @@
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 83b7cc7..229dccc 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -589,6 +589,8 @@ pub struct World {
+     /// Chunks within simulation distance and chunks forced to stay active.
+     /// Check that a chunk has finished loading before using its data.
+     pub active_chunks: RwLock<Arc<ActiveChunks>>,
++    /// Chunks this node ticks. `None` keeps every active chunk.
++    pub tick_owned: RwLock<Option<FxHashSet<ChunkPos>>>,
+     pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
+     /// Entities spawned by ticking entities, with their sequential order.
+     tick_spawns: std::sync::Mutex<Vec<(u64, i32)>>,
+@@ -826,6 +828,7 @@ impl World {
+             spawn_state: ArcSwap::new(Arc::new(SpawnState::empty())),
+             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
+             active_chunks: RwLock::new(Arc::default()),
++            tick_owned: RwLock::new(Self::tick_owned_from_env()),
+             navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
+             tick_spawns: std::sync::Mutex::new(Vec::new()),
+             has_tick_spawns: std::sync::atomic::AtomicBool::new(false),
+@@ -1146,6 +1149,24 @@ impl World {
+         self.apply_active_chunk_changes(changes);
+     }
+ 
++    /// Chunk rectangle from `RADIONOISE_TICK_OWNED=min_x,min_z,max_x,max_z`.
++    /// Absent or malformed means every active chunk.
++    fn tick_owned_from_env() -> Option<FxHashSet<ChunkPos>> {
++        let raw = std::env::var("RADIONOISE_TICK_OWNED").ok()?;
++        let bounds: Vec<i32> = raw
++            .split(',')
++            .map(|part| part.trim().parse().ok())
++            .collect::<Option<_>>()?;
++        let [min_x, min_z, max_x, max_z] = bounds.as_slice() else {
++            return None;
++        };
++        Some(
++            (*min_x..=*max_x)
++                .flat_map(|x| (*min_z..=*max_z).map(move |z| ChunkPos::new(x, z)))
++                .collect(),
++        )
++    }
++
+     fn all_forced_chunks(&self) -> FxHashSet<ChunkPos> {
+         let mut forced_chunks = self
+             .forced_chunks
+@@ -1231,6 +1252,15 @@ impl World {
+             );
+         }
+ 
++        if let Some(owned) = self
++            .tick_owned
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .as_ref()
++        {
++            Arc::make_mut(&mut active_chunks).retain(|pos| owned.contains(&pos));
++        }
++
+         if let Some(active) = Arc::get_mut(&mut active_chunks) {
+             active.index_tick_order();
+         }
+@@ -2159,6 +2189,31 @@ impl World {
+             .insert(position, block_state_id);
+     }
+ 
++    /// 区块的状态摘要（state-hash-spec v0.1）。
++    pub fn chunk_state_digest(&self, chunk_pos: ChunkPos) -> Option<[u8; 32]> {
++        self.level
++            .read_chunk_sync(&chunk_pos, |chunk| chunk.state_digest())
++    }
++
++    /// 区域（`chunks_per_side` × `chunks_per_side` 个区块）的状态摘要，只算已加载的区块。
++    pub fn region_state_digest(
++        &self,
++        region_x: i32,
++        region_z: i32,
++        chunks_per_side: u32,
++    ) -> [u8; 32] {
++        let side = chunks_per_side as i32;
++        let mut chunks = Vec::new();
++        for x in region_x * side..region_x * side + side {
++            for z in region_z * side..region_z * side + side {
++                if let Some(digest) = self.chunk_state_digest(ChunkPos::new(x, z)) {
++                    chunks.push((x, z, digest));
++                }
++            }
++        }
++        pumpkin_world::state_hash::region_digest(chunks)
++    }
++
+     /// Queues block state changes for broadcast to nearby players.
+     ///
+     /// Call [`flush_block_updates`](Self::flush_block_updates) afterward to send the packets.
+@@ -6033,6 +6088,13 @@ impl World {
+                         true
+                     },
+                 )?;
++                chunk.note_state_change(
++                    position.0.x,
++                    position.0.y,
++                    position.0.z,
++                    replaced_block_state_id,
++                    block_state_id,
++                );
+                 // Mark chunk dirty if it isn't already
+                 if replaced_block_state_id != block_state_id && !chunk.is_dirty() {
+                     chunk.mark_dirty(true);
+diff --git a/crates/pumpkin-plugin-host/src/world_chunks.rs b/crates/pumpkin-plugin-host/src/world_chunks.rs
+index 50215aa..3b63f06 100644
+--- a/crates/pumpkin-plugin-host/src/world_chunks.rs
++++ b/crates/pumpkin-plugin-host/src/world_chunks.rs
+@@ -291,6 +291,13 @@ impl ChunkHandle {
+             chunk_data.mark_dirty(true);
+             let absolute_pos =
+                 InternalBlockPos::new(chunk_data.x * 16 + pos.x, pos.y, chunk_data.z * 16 + pos.z);
++            chunk_data.note_state_change(
++                chunk_data.x * 16 + pos.x,
++                pos.y,
++                chunk_data.z * 16 + pos.z,
++                replaced,
++                state,
++            );
+             self.0.0.register_block_change(absolute_pos, state);
+         }
+         Ok(())
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index 2be9d57..0ef0131 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -891,6 +891,7 @@ impl ChunkData {
+ 
+         Ok(Self {
+             section,
++            state_digest_cache: std::sync::RwLock::new(None),
+             heightmap: std::sync::Mutex::new(heightmaps),
+             x: position.x,
+             z: position.y,
+@@ -1884,6 +1885,7 @@ impl ChunkData {
+ 
+         Ok(Self {
+             section,
++            state_digest_cache: std::sync::RwLock::new(None),
+             heightmap: std::sync::Mutex::new(heightmaps),
+             x: position.x,
+             z: position.y,
+diff --git a/crates/pumpkin-world/src/chunk/io/converter.rs b/crates/pumpkin-world/src/chunk/io/converter.rs
+index 665a3c9..288e687 100644
+--- a/crates/pumpkin-world/src/chunk/io/converter.rs
++++ b/crates/pumpkin-world/src/chunk/io/converter.rs
+@@ -726,6 +726,7 @@ mod tests {
+ 
+         let chunk = ChunkData {
+             section: sections,
++            state_digest_cache: std::sync::RwLock::new(None),
+             heightmap: Mutex::new(ChunkHeightmaps::default()),
+             x: chunk_pos.x,
+             z: chunk_pos.y,
+diff --git a/crates/pumpkin-world/src/chunk/mod.rs b/crates/pumpkin-world/src/chunk/mod.rs
+index 97a3728..bc34b85 100644
+--- a/crates/pumpkin-world/src/chunk/mod.rs
++++ b/crates/pumpkin-world/src/chunk/mod.rs
+@@ -163,6 +163,8 @@ pub struct StructureSpawnBounds {
+ // Clone here cause we want to clone a snapshot of the chunk so we don't block writing for too long
+ pub struct ChunkData {
+     pub section: ChunkSections,
++    /// 状态摘要缓存（state-hash-spec v0.1）。`None` 表示还没算过。
++    pub(crate) state_digest_cache: RwLock<Option<[u8; 32]>>,
+     /// See `https://minecraft.wiki/w/Heightmap` for more info
+     pub heightmap: std::sync::Mutex<ChunkHeightmaps>,
+     pub x: i32,
+@@ -947,6 +949,7 @@ impl ChunkData {
+     pub fn empty(x: i32, z: i32) -> Self {
+         Self {
+             section: ChunkSections::new(24, -64),
++            state_digest_cache: RwLock::new(None),
+             heightmap: std::sync::Mutex::new(ChunkHeightmaps::default()),
+             x,
+             z,
+@@ -973,6 +976,48 @@ impl ChunkData {
+         std::sync::Arc::new(Self::empty(x, z))
+     }
+ 
++    /// 区块状态摘要。第一次按全量算，之后由写入路径增量更新。
++    pub fn state_digest(&self) -> [u8; 32] {
++        if let Some(digest) = *self
++            .state_digest_cache
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++        {
++            return digest;
++        }
++        let digest = crate::state_hash::chunk_digest(self);
++        *self
++            .state_digest_cache
++            .write()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(digest);
++        digest
++    }
++
++    /// 摘要已算过时，按增量记下一次方块状态更替。坐标是绝对坐标。
++    pub fn note_state_change(
++        &self,
++        x: i32,
++        y: i32,
++        z: i32,
++        old_state: BlockStateId,
++        new_state: BlockStateId,
++    ) {
++        let mut cache = self
++            .state_digest_cache
++            .write()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if let Some(digest) = cache.as_mut() {
++            crate::state_hash::update(
++                digest,
++                x,
++                y,
++                z,
++                old_state.as_u16() as u32,
++                new_state.as_u16() as u32,
++            );
++        }
++    }
++
+     /// Returns the replaced block state ID
+     pub fn set_block_absolute_y(
+         &self,
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_state.rs b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+index 6ab2dff..29f8bbf 100644
+--- a/crates/pumpkin-world/src/chunk_system/chunk_state.rs
++++ b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+@@ -291,6 +291,7 @@ impl Chunk {
+             self,
+             Self::Level(Arc::new(ChunkData {
+                 section: ChunkSections::new(0, 0),
++                state_digest_cache: std::sync::RwLock::new(None),
+                 heightmap: Mutex::default(),
+                 x: 0,
+                 z: 0,
+@@ -374,6 +375,7 @@ impl Chunk {
+         };
+ 
+         let chunk = ChunkData {
++            state_digest_cache: std::sync::RwLock::new(None),
+             light_engine: Mutex::new(light_data),
+             light_populated: AtomicBool::new(is_lit),
+             section: sections,
+diff --git a/crates/pumpkin-world/src/lib.rs b/crates/pumpkin-world/src/lib.rs
+index ac353f4..6dfe07a 100644
+--- a/crates/pumpkin-world/src/lib.rs
++++ b/crates/pumpkin-world/src/lib.rs
+@@ -26,6 +26,7 @@ pub mod level;
+ pub mod lighting;
+ pub mod poi;
+ pub mod region;
++pub mod state_hash;
+ pub mod test_instance;
+ pub mod tick;
+ pub mod world;
+diff --git a/crates/pumpkin-world/src/state_hash.rs b/crates/pumpkin-world/src/state_hash.rs
+new file mode 100644
+index 0000000..a22b696
+--- /dev/null
++++ b/crates/pumpkin-world/src/state_hash.rs
+@@ -0,0 +1,182 @@
++//! 状态哈希 v0.1，算法见 `docs/state-hash-spec.md`。
++use crate::chunk::ChunkData;
++
++pub const LANE_SEEDS: [u64; 4] = [
++    0x243F_6A88_85A3_08D3,
++    0x1319_8A2E_0370_7344,
++    0xA409_3822_299F_31D0,
++    0x082E_FA98_EC4E_6C89,
++];
++
++const STATE_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
++const X_MUL: u64 = 0xD6E8_FEB8_6659_FD93;
++const Y_MUL: u64 = 0xA5A3_564E_27F8_862F;
++const Z_MUL: u64 = 0x8F1B_BCDC_BFA5_A3C1;
++
++const fn mix64(mut z: u64) -> u64 {
++    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++    z ^ (z >> 31)
++}
++
++const fn lane(seed: u64, state_id: u32, x: i32, y: i32, z: i32) -> u64 {
++    let v = seed
++        ^ (state_id as u64).wrapping_mul(STATE_MUL)
++        ^ (x as u32 as u64).wrapping_mul(X_MUL)
++        ^ (y as u32 as u64).wrapping_mul(Y_MUL)
++        ^ (z as u32 as u64).wrapping_mul(Z_MUL);
++    mix64(v)
++}
++
++pub fn block_hash(state_id: u32, x: i32, y: i32, z: i32) -> [u8; 32] {
++    let mut out = [0u8; 32];
++    for (index, seed) in LANE_SEEDS.into_iter().enumerate() {
++        out[index * 8..(index + 1) * 8].copy_from_slice(&lane(seed, state_id, x, y, z).to_le_bytes());
++    }
++    out
++}
++
++fn xor_block(digest: &mut [u8; 32], value: &[u8; 32]) {
++    for (a, b) in digest.iter_mut().zip(value) {
++        *a ^= b;
++    }
++}
++
++pub fn update(
++    digest: &mut [u8; 32],
++    x: i32,
++    y: i32,
++    z: i32,
++    old_state: u32,
++    new_state: u32,
++) {
++    if old_state == new_state {
++        return;
++    }
++    xor_block(digest, &block_hash(old_state, x, y, z));
++    xor_block(digest, &block_hash(new_state, x, y, z));
++}
++
++/// 区块全量摘要：对区块内全部位置异或，空气也算。
++pub fn chunk_digest(chunk: &ChunkData) -> [u8; 32] {
++    let sections = chunk
++        .section
++        .block_sections
++        .read()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    let min_y = chunk.section.min_y;
++    let base_x = chunk.x * 16;
++    let base_z = chunk.z * 16;
++    let mut digest = [0u8; 32];
++    for (index, section) in sections.iter().enumerate() {
++        let base_y = min_y + index as i32 * 16;
++        for y in 0..16 {
++            for z in 0..16 {
++                for x in 0..16 {
++                    let state = section.get(x, y, z);
++                    xor_block(
++                        &mut digest,
++                        &block_hash(
++                            state.as_u16() as u32,
++                            base_x + x as i32,
++                            base_y + y as i32,
++                            base_z + z as i32,
++                        ),
++                    );
++                }
++            }
++        }
++    }
++    digest
++}
++
++/// 区域摘要：已加载区块摘要的异或。同一坐标重复传入只保留一条。
++pub fn region_digest(chunks: impl IntoIterator<Item = (i32, i32, [u8; 32])>) -> [u8; 32] {
++    let mut chunks: Vec<(i32, i32, [u8; 32])> = chunks.into_iter().collect();
++    chunks.sort_unstable_by_key(|&(x, z, _)| (x, z));
++    chunks.dedup_by_key(|chunk| (chunk.0, chunk.1));
++    let mut digest = [0u8; 32];
++    for (_, _, chunk) in chunks {
++        xor_block(&mut digest, &chunk);
++    }
++    digest
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::Block;
++
++    fn hex(bytes: &[u8; 32]) -> String {
++        bytes.iter().map(|b| format!("{b:02x}")).collect()
++    }
++
++    fn xor_all(blocks: &[(i32, i32, i32, u32)]) -> [u8; 32] {
++        let mut digest = [0u8; 32];
++        for &(x, y, z, state) in blocks {
++            xor_block(&mut digest, &block_hash(state, x, y, z));
++        }
++        digest
++    }
++
++    #[test]
++    fn matches_spec_vectors() {
++        assert_eq!(
++            hex(&xor_all(&[])),
++            "0000000000000000000000000000000000000000000000000000000000000000"
++        );
++        assert_eq!(
++            hex(&block_hash(1, 0, 0, 0)),
++            "06d475026e4fa49d0aa213d97b4d64e729acbbe9d9df1a592605e87a2bfb29e9"
++        );
++        assert_eq!(
++            hex(&xor_all(&[(0, 0, 0, 1), (1, 0, 0, 2)])),
++            "23d289f6b7f41cf9852ff7d4ec42a0b984f1b7057d878fd345f0cd8f9dcdd2d0"
++        );
++        assert_eq!(
++            hex(&xor_all(&[(0, 0, 0, 1), (1, 0, 0, 2), (-1, 64, -2, 3)])),
++            "9ef463a14811b4e587ec8e4ccf8940d8308ad54d26d1a74cae1d371a273492d1"
++        );
++    }
++
++    #[test]
++    fn region_digest_matches_spec_vectors() {
++        assert_eq!(
++            hex(&region_digest([])),
++            "0000000000000000000000000000000000000000000000000000000000000000"
++        );
++        assert_eq!(
++            hex(&region_digest([(-1, 0, [0u8; 32])])),
++            "0000000000000000000000000000000000000000000000000000000000000000"
++        );
++        let a: [u8; 32] = std::array::from_fn(|i| i as u8);
++        let b: [u8; 32] = std::array::from_fn(|i| (31 - i) as u8);
++        let expected = "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f";
++        assert_eq!(hex(&region_digest([(1, 2, a), (0, 0, b)])), expected);
++        assert_eq!(hex(&region_digest([(0, 0, b), (1, 2, a)])), expected);
++        assert_eq!(
++            hex(&region_digest([(0, 0, a), (0, 0, a)])),
++            hex(&region_digest([(0, 0, a)]))
++        );
++    }
++
++    #[test]
++    fn chunk_incremental_matches_full_recompute() {
++        let chunk = ChunkData::empty(0, 0);
++        let stone = Block::STONE.default_state.id;
++        let dirt = Block::DIRT.default_state.id;
++        let baseline = chunk.state_digest();
++        assert_eq!(baseline, chunk_digest(&chunk));
++        for (x, y, z, state) in [
++            (0usize, 64, 0, stone),
++            (5, 64, 9, dirt),
++            (0, 64, 0, dirt),
++            (15, -64, 15, stone),
++            (7, 319, 7, dirt),
++        ] {
++            let old = chunk.set_block_absolute_y(x, y, z, state);
++            chunk.note_state_change(x as i32, y, z as i32, old, state);
++            assert_eq!(chunk.state_digest(), chunk_digest(&chunk));
++        }
++    }
++}
+diff --git a/crates/pumpkin-world/src/tick/active.rs b/crates/pumpkin-world/src/tick/active.rs
+index 66b660d..4bf464c 100644
+--- a/crates/pumpkin-world/src/tick/active.rs
++++ b/crates/pumpkin-world/src/tick/active.rs
+@@ -29,6 +29,12 @@ impl ActiveChunks {
+         self.indexed = false;
+     }
+ 
++    /// Drops positions that `keep` rejects. Call [`Self::index_tick_order`] afterwards.
++    pub fn retain(&mut self, mut keep: impl FnMut(ChunkPos) -> bool) {
++        self.positions.retain(|pos, _| keep(*pos));
++        self.indexed = false;
++    }
++
+     #[must_use]
+     pub fn contains(&self, pos: &ChunkPos) -> bool {
+         self.positions.contains_key(pos)
