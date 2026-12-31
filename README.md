@@ -25,3 +25,9 @@ cargo build --release
 ## 许可
 
 补丁修改 GPL-3.0 的 Pumpkin，本仓按 GPL-3.0 发布，见 `LICENSE`。
+
+## 仓库
+
+- GitHub：<https://github.com/KelaLeaf/radionoise-patch>
+- CNB 镜像：<https://cnb.cool/cerasusdream/radionoise-patch>
+- 主仓：<https://github.com/KelaLeaf/radionoise>
