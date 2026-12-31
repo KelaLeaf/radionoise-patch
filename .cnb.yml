@@ -9,3 +9,14 @@ main:
             auth_type: https
             sync_mode: pull
             force: true
+
+  api_trigger:
+    - name: sync-from-github
+      stages:
+        - name: sync-from-github
+          image: tencentcom/git-sync
+          settings:
+            target_url: https://github.com/KelaLeaf/radionoise-patch.git
+            auth_type: https
+            sync_mode: pull
+            force: true
