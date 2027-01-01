@@ -1,5 +1,5 @@
 diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
-index 83b7cc7..6dd0e4a 100644
+index 83b7cc7..ec8bb1e 100644
 --- a/crates/pumpkin-core/src/world/mod.rs
 +++ b/crates/pumpkin-core/src/world/mod.rs
 @@ -589,6 +589,8 @@ pub struct World {
@@ -60,7 +60,7 @@ index 83b7cc7..6dd0e4a 100644
          if let Some(active) = Arc::get_mut(&mut active_chunks) {
              active.index_tick_order();
          }
-@@ -2159,6 +2189,31 @@ impl World {
+@@ -2159,6 +2189,46 @@ impl World {
              .insert(position, block_state_id);
      }
  
@@ -68,6 +68,21 @@ index 83b7cc7..6dd0e4a 100644
 +    pub fn chunk_state_digest(&self, chunk_pos: ChunkPos) -> Option<[u8; 32]> {
 +        self.level
 +            .read_chunk_sync(&chunk_pos, |chunk| chunk.state_digest())
++    }
++
++    /// 区域里已加载区块的位掩码：第 `x * side + z` 位为 1 表示该区块已加载，`side = chunks_per_side`。
++    pub fn region_loaded_mask(&self, region_x: i32, region_z: i32, chunks_per_side: u32) -> u64 {
++        let side = chunks_per_side as i32;
++        let mut mask = 0u64;
++        for x in 0..side {
++            for z in 0..side {
++                let pos = ChunkPos::new(region_x * side + x, region_z * side + z);
++                if self.level.read_chunk_sync(&pos, |_| ()).is_some() {
++                    mask |= 1u64 << (x * side + z);
++                }
++            }
++        }
++        mask
 +    }
 +
 +    /// 区域（`chunks_per_side` × `chunks_per_side` 个区块）的状态摘要，只算已加载的区块。
@@ -92,7 +107,7 @@ index 83b7cc7..6dd0e4a 100644
      /// Queues block state changes for broadcast to nearby players.
      ///
      /// Call [`flush_block_updates`](Self::flush_block_updates) afterward to send the packets.
-@@ -6033,6 +6088,13 @@ impl World {
+@@ -6033,6 +6103,13 @@ impl World {
                          true
                      },
                  )?;
@@ -106,7 +121,7 @@ index 83b7cc7..6dd0e4a 100644
                  // Mark chunk dirty if it isn't already
                  if replaced_block_state_id != block_state_id && !chunk.is_dirty() {
                      chunk.mark_dirty(true);
-@@ -8127,6 +8189,33 @@ impl World {
+@@ -8127,6 +8204,46 @@ impl World {
      }
  
      pub fn get_custom_data(&self, namespace: &str, key: &str) -> Option<pumpkin_nbt::tag::NbtTag> {
@@ -122,6 +137,19 @@ index 83b7cc7..6dd0e4a 100644
 +                let digest = self.region_state_digest(x, z, side);
 +                return Some(pumpkin_nbt::tag::NbtTag::ByteArray(
 +                    digest.iter().map(|byte| *byte as i8).collect(),
++                ));
++            }
++            if let Some(rest) = key.strip_prefix("region_loaded_mask:") {
++                let mut parts = rest.split(':');
++                let x = parts.next()?.parse::<i32>().ok()?;
++                let z = parts.next()?.parse::<i32>().ok()?;
++                let side = parts.next()?.parse::<u32>().ok()?;
++                if parts.next().is_some() {
++                    return None;
++                }
++                let mask = self.region_loaded_mask(x, z, side);
++                return Some(pumpkin_nbt::tag::NbtTag::ByteArray(
++                    mask.to_le_bytes().iter().map(|byte| *byte as i8).collect(),
 +                ));
 +            }
 +            if let Some(rest) = key.strip_prefix("chunk_state_digest:") {
