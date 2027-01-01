@@ -1,5 +1,5 @@
 diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
-index 83b7cc7..229dccc 100644
+index 83b7cc7..6dd0e4a 100644
 --- a/crates/pumpkin-core/src/world/mod.rs
 +++ b/crates/pumpkin-core/src/world/mod.rs
 @@ -589,6 +589,8 @@ pub struct World {
@@ -106,6 +106,40 @@ index 83b7cc7..229dccc 100644
                  // Mark chunk dirty if it isn't already
                  if replaced_block_state_id != block_state_id && !chunk.is_dirty() {
                      chunk.mark_dirty(true);
+@@ -8127,6 +8189,33 @@ impl World {
+     }
+ 
+     pub fn get_custom_data(&self, namespace: &str, key: &str) -> Option<pumpkin_nbt::tag::NbtTag> {
++        if namespace == "radionoise" {
++            if let Some(rest) = key.strip_prefix("region_state_digest:") {
++                let mut parts = rest.split(':');
++                let x = parts.next()?.parse::<i32>().ok()?;
++                let z = parts.next()?.parse::<i32>().ok()?;
++                let side = parts.next()?.parse::<u32>().ok()?;
++                if parts.next().is_some() {
++                    return None;
++                }
++                let digest = self.region_state_digest(x, z, side);
++                return Some(pumpkin_nbt::tag::NbtTag::ByteArray(
++                    digest.iter().map(|byte| *byte as i8).collect(),
++                ));
++            }
++            if let Some(rest) = key.strip_prefix("chunk_state_digest:") {
++                let mut parts = rest.split(':');
++                let x = parts.next()?.parse::<i32>().ok()?;
++                let z = parts.next()?.parse::<i32>().ok()?;
++                if parts.next().is_some() {
++                    return None;
++                }
++                let digest = self.chunk_state_digest(ChunkPos::new(x, z))?;
++                return Some(pumpkin_nbt::tag::NbtTag::ByteArray(
++                    digest.iter().map(|byte| *byte as i8).collect(),
++                ));
++            }
++        }
+         let custom_data = self
+             .custom_data
+             .lock()
 diff --git a/crates/pumpkin-plugin-host/src/world_chunks.rs b/crates/pumpkin-plugin-host/src/world_chunks.rs
 index 50215aa..3b63f06 100644
 --- a/crates/pumpkin-plugin-host/src/world_chunks.rs
